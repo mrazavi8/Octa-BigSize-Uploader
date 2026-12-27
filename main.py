@@ -2,6 +2,7 @@
 میکروسرویس کمکی Octa-BigSize-Uploader (FastAPI + yt-dlp + Telethon/cryptg):
 - مخصوص دانلود و آپلود ویدیوهای 720p و 1080p بالای ۵۰ مگابایت (تا سقف ۳۵۰ مگابایت) به کانال پل
 - اتصال درخواستی (On-Demand) به تلگرام + قطع اتصال فوری پس از آپلود جهت فعال ماندن Serverless/Sleep در Railway
+- پشتیبانی کامل از MTPROTO_STRING_SESSION و BRIDGE_CHANNEL_ACCESS_HASH برای جلوگیری از FloodWait و ChannelInvalidError
 - کش دیسک Deno/EJS + دانلود IPv4 با چانک ۱۰ مگابایتی + قطع خودکار پروفایل کند (ضد-تراتلینگ)
 - Fallback هوشمند فرمت روی پروفایل‌های پشتیبان یوتیوب (رفع خطای format not available)
 - تایم‌اوت سخت ۲۶۵ ثانیه‌ای (هم‌تراز با Octa-Downloader و @AIOctabot برای تضمین بازگشت کردیت در خطا)
@@ -46,8 +47,15 @@ log = logging.getLogger("octa.mtproto")
 # ۱. تنظیمات محیطی و محدوده‌های سخت حفاظت از سرور رایگان
 # =========================================================
 
+def _env_str(name: str, default: str = "") -> str:
+    val = os.getenv(name, default).strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+        val = val[1:-1].strip()
+    return val
+
+
 def _env_int(name: str, default: int) -> int:
-    raw = os.getenv(name, "").strip()
+    raw = _env_str(name, "")
     if not raw:
         return default
     try:
@@ -56,21 +64,17 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-UPLOADER_SECRET: str = (
-    os.getenv("MTPROTO_UPLOADER_SECRET", "").strip()
-    or os.getenv("UPLOADER_SECRET", "").strip()
-)
+UPLOADER_SECRET: str = _env_str("MTPROTO_UPLOADER_SECRET") or _env_str("UPLOADER_SECRET")
 TG_API_ID: int = _env_int("TG_API_ID", 0)
-TG_API_HASH: str = os.getenv("TG_API_HASH", "").strip()
-BOT_TOKEN: str = (
-    os.getenv("MTPROTO_BOT_TOKEN", "").strip()
-    or os.getenv("DOWNLOADER_BOT_TOKEN", "").strip()
-)
-MTPROTO_STRING_SESSION: str = os.getenv("MTPROTO_STRING_SESSION", "").strip()
-YT_COOKIES_B64: str = os.getenv("YT_COOKIES_B64", "").strip()
-EXTRACTOR_PROXY: str = os.getenv("EXTRACTOR_PROXY", "").strip()
+TG_API_HASH: str = _env_str("TG_API_HASH")
+BOT_TOKEN: str = _env_str("MTPROTO_BOT_TOKEN") or _env_str("DOWNLOADER_BOT_TOKEN")
+MTPROTO_STRING_SESSION: str = _env_str("MTPROTO_STRING_SESSION")
+BRIDGE_CHANNEL_ID: int = _env_int("BRIDGE_CHANNEL_ID", 0)
+BRIDGE_CHANNEL_ACCESS_HASH: int = _env_int("BRIDGE_CHANNEL_ACCESS_HASH", 0)
+YT_COOKIES_B64: str = _env_str("YT_COOKIES_B64")
+EXTRACTOR_PROXY: str = _env_str("EXTRACTOR_PROXY")
 
-WORK_DIR = Path(os.getenv("TEMP_MEDIA_DIR", "/tmp/octa_mtproto"))
+WORK_DIR = Path(_env_str("TEMP_MEDIA_DIR", "/tmp/octa_mtproto"))
 WORK_DIR.mkdir(parents=True, exist_ok=True)
 YTDLP_CACHE_DIR = WORK_DIR / "ytdlp_cache"
 SESSION_PREFIX = str(WORK_DIR / "mtproto_bot_session")
@@ -577,14 +581,19 @@ async def _make_thumbnail(video_path: Path, thumb_path: Path, job_id: str) -> Op
 # =========================================================
 
 async def _resolve_bridge_entity(client: TelegramClient, channel_id: int) -> Any:
-    """یافتن مطمئن کانال خصوصی پل حتی در اولین اجرای کانتینر جدید."""
+    """یافتن مطمئن کانال خصوصی پل روی کانتینر Serverless بدون خطای ChannelInvalidError."""
+    s = str(channel_id)
+    raw_id = int(s[4:]) if s.startswith("-100") else abs(int(channel_id))
+
+    if BRIDGE_CHANNEL_ACCESS_HASH and (
+        not BRIDGE_CHANNEL_ID or int(channel_id) == BRIDGE_CHANNEL_ID
+    ):
+        return InputPeerChannel(raw_id, BRIDGE_CHANNEL_ACCESS_HASH)
+
     try:
         return await client.get_input_entity(channel_id)
     except Exception:
         pass
-
-    s = str(channel_id)
-    raw_id = int(s[4:]) if s.startswith("-100") else abs(int(channel_id))
 
     try:
         return await client.get_entity(PeerChannel(raw_id))
@@ -617,8 +626,15 @@ async def _upload_via_telethon(
     پشتیبانی از StringSession ثابت جهت جلوگیری از FloodWait در ری‌استارت‌ها،
     آپلود فایل تا ۳۵۰ مگابایت با گزارش پیشرفت زنده و قطع اتصال فوری در بلوک finally.
     """
-    if not (TG_API_ID and TG_API_HASH and BOT_TOKEN):
-        raise RuntimeError("متغیرهای TG_API_ID، TG_API_HASH یا BOT_TOKEN روی سرویس کمکی تنظیم نشده‌اند.")
+    if not (TG_API_ID and TG_API_HASH and (MTPROTO_STRING_SESSION or BOT_TOKEN)):
+        raise RuntimeError(
+            "متغیرهای TG_API_ID، TG_API_HASH یا MTPROTO_STRING_SESSION/BOT_TOKEN روی سرویس کمکی تنظیم نشده‌اند."
+        )
+
+    if not MTPROTO_STRING_SESSION:
+        log.warning(
+            "MTPROTO_STRING_SESSION is not set; using ephemeral /tmp session (high FloodWait risk on Serverless)."
+        )
 
     file_size = video_path.stat().st_size
     jobs.update(
@@ -666,6 +682,8 @@ async def _upload_via_telethon(
     try:
         await client.connect()
         if not await client.is_user_authorized():
+            if not BOT_TOKEN:
+                raise RuntimeError("سشن MTProto منقضی شده و BOT_TOKEN نیز تعریف نشده است.")
             await client.sign_in(bot_token=BOT_TOKEN)
 
         entity = await _resolve_bridge_entity(client, channel_id)
@@ -739,10 +757,11 @@ async def lifespan(app: FastAPI):
     YTDLP_CACHE_DIR.mkdir(parents=True, exist_ok=True)
     _cleanup_stale_job_dirs()
     log.info(
-        "Octa-BigSize-Uploader started (max=%dMB | timeout=%ds | string_session=%s)",
+        "Octa-BigSize-Uploader started (max=%dMB | timeout=%ds | string_session=%s | bridge_access_hash=%s)",
         HARD_MAX_MB,
         int(UPLOAD_HARD_TIMEOUT_SEC),
         bool(MTPROTO_STRING_SESSION),
+        bool(BRIDGE_CHANNEL_ACCESS_HASH),
     )
     yield
 
@@ -756,7 +775,9 @@ async def health() -> Dict[str, Any]:
         "ok": True,
         "service": "octa-mtproto-uploader",
         "uptime_sec": int(time.time() - START_TIME),
-        "ready": bool(TG_API_ID and TG_API_HASH and BOT_TOKEN and UPLOADER_SECRET),
+        "ready": bool(TG_API_ID and TG_API_HASH and (MTPROTO_STRING_SESSION or BOT_TOKEN) and UPLOADER_SECRET),
+        "string_session_configured": bool(MTPROTO_STRING_SESSION),
+        "bridge_access_hash_configured": bool(BRIDGE_CHANNEL_ACCESS_HASH),
     }
 
 
